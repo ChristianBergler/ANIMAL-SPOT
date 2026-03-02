@@ -102,6 +102,7 @@ class Trainer:
         val_metric: Union[int, str] = "loss",
         val_metric_mode: str = "min",
         start_epoch=0,
+        scheduler_step_per_batch: bool = False,
     ):
         self.logger.info("Init model on device '{}'".format(device))
         self.model = self.model.to(device)
@@ -156,7 +157,8 @@ class Trainer:
                 val_comp = operator.gt
             for epoch in range(start_epoch, n_epochs):
                 self.train_epoch(
-                    epoch, train_loader, loss_fn, optimizer, metrics, device
+                    epoch, train_loader, loss_fn, optimizer, metrics, device,
+                    scheduler=scheduler if scheduler_step_per_batch else None
                 )
                 if epoch % val_interval == 0 or epoch == n_epochs - 1:
                     val_loss = self.test_epoch(
@@ -183,7 +185,9 @@ class Trainer:
                             "classes": train_loader.dataset.class_dist_dict
                         }
                     )
-                    scheduler.step(val_result)
+                    # Only step scheduler here if using ReduceLROnPlateau (not per-batch)
+                    if not scheduler_step_per_batch:
+                        scheduler.step(val_result)
                     if early_stopping.step(val_result):
                         self.logger.info(
                             "No improvment over the last {} epochs. Stopping.".format(
@@ -221,7 +225,7 @@ class Trainer:
     """
     Training of one epoch using pre-extracted training data, loss function, optimizer, and respective metrics
     """
-    def train_epoch(self, epoch, train_loader, loss_fn, optimizer, metrics, device):
+    def train_epoch(self, epoch, train_loader, loss_fn, optimizer, metrics, device, scheduler=None):
         self.logger.debug("train|{}|start".format(epoch))
         if isinstance(metrics, list):
             for metric in metrics:
@@ -260,6 +264,10 @@ class Trainer:
             loss.backward()
 
             optimizer.step()
+
+            # Step scheduler per batch if using OneCycleLR
+            if scheduler is not None:
+                scheduler.step()
 
             epoch_loss.update(loss)
 
@@ -506,8 +514,30 @@ class Trainer:
             log_str += "|loss:{:0.3f}".format(loss)
             if isinstance(metrics, dict):
                 for name, metric in metrics.items():
-                    self.writer.add_scalar(phase + "/" + name, metric.get(), epoch)
-                    log_str += "|{}:{:0.3f}".format(name, metric.get())
+                    # Handle PerClassAccuracy metrics specially
+                    if isinstance(metric, m.PerClassAccuracy):
+                        per_class_acc = metric.get()
+                        # Get class names if available
+                        if hasattr(self, 'idx_to_class') and self.idx_to_class is not None:
+                            idx_to_class = self.idx_to_class
+                            class_names = [idx_to_class.get(i, f"class_{i}") for i in range(len(per_class_acc))]
+                        else:
+                            class_names = [f"class_{i}" for i in range(len(per_class_acc))]
+
+                        # Log each class accuracy separately
+                        for class_idx, acc in enumerate(per_class_acc):
+                            self.writer.add_scalar(
+                                phase + "/per_class_accuracy/" + class_names[class_idx],
+                                acc,
+                                epoch
+                            )
+                        # Also log mean per-class accuracy
+                        mean_per_class_acc = sum(per_class_acc) / len(per_class_acc) if len(per_class_acc) > 0 else 0.0
+                        self.writer.add_scalar(phase + "/mean_per_class_accuracy", mean_per_class_acc, epoch)
+                        log_str += "|mean_per_class_acc:{:0.3f}".format(mean_per_class_acc)
+                    else:
+                        self.writer.add_scalar(phase + "/" + name, metric.get(), epoch)
+                        log_str += "|{}:{:0.3f}".format(name, metric.get())
             else:
                 for i, metric in enumerate(metrics):
                     self.writer.add_scalar(

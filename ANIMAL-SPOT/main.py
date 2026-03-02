@@ -20,6 +20,15 @@ import torch
 import torch.onnx
 import torch.nn as nn
 import torch.optim as optim
+from torch.utils.data import WeightedRandomSampler
+from torch.optim.lr_scheduler import OneCycleLR
+
+# CUDA optimizations for faster training
+if torch.cuda.is_available():
+    torch.backends.cudnn.benchmark = True  # Auto-tune cuDNN for faster convolutions
+    # Use new TF32 API (PyTorch 2.0+) to avoid deprecation warnings
+    # 'high' enables TF32 for better performance on Ampere+ GPUs
+    torch.set_float32_matmul_precision('high')
 
 from data.audiodataset import (
     get_audio_files_from_dir,
@@ -34,6 +43,8 @@ from utils.logging import Logger
 from collections import OrderedDict
 from models.residual_encoder import DefaultEncoderOpts
 from models.residual_encoder import ResidualEncoder as Encoder
+from models.convnext_encoder import DefaultEncoderOpts as DefaultConvNextEncoderOpts
+from models.convnext_encoder import ConvNextEncoder
 from models.classifier import Classifier, DefaultClassifierOpts
 
 parser = argparse.ArgumentParser()
@@ -175,13 +186,52 @@ parser.add_argument(
     help="Early stopping (stop training) after N/epochs_per_eval epochs without any improvements on the validation set.",
 )
 
+""" Class balancing parameters """
+parser.add_argument(
+    "--weighted_sampling",
+    action="store_true",
+    help="Enable weighted sampling to balance class distribution during training.",
+)
+
+parser.add_argument(
+    "--sampling_strategy",
+    type=str,
+    default="sqrt_inverse_freq",
+    choices=["inverse_freq", "sqrt_inverse_freq", "effective_num"],
+    help="Strategy for computing sample weights: inverse_freq, sqrt_inverse_freq (default), effective_num.",
+)
+
+parser.add_argument(
+    "--rare_class_boost",
+    type=float,
+    default=1.5,
+    help="Boost factor for rare classes (classes with < 5%% of samples). Default: 1.5",
+)
+
+""" Loss function parameters """
+parser.add_argument(
+    "--label_smoothing",
+    type=float,
+    default=0.0,
+    help="Label smoothing factor (0.0 = no smoothing, 0.1 = recommended). Default: 0.0",
+)
+
+""" Scheduler parameters """
+parser.add_argument(
+    "--scheduler",
+    type=str,
+    default="plateau",
+    choices=["plateau", "onecycle"],
+    help="Learning rate scheduler: plateau (ReduceLROnPlateau) or onecycle (OneCycleLR). Default: plateau",
+)
+
 """ Input parameters """
 parser.add_argument(
     "--filter_broken_audio", action="store_true", help="Filter files which are below a minimum loudness of 1e-3 (float32)."
 )
 
 parser.add_argument(
-    "--sequence_len", type=int, default=1280, help="Sequence length in ms."
+    "--sequence_len", type=int, default=1000, help="Sequence length in ms."
 )
 
 parser.add_argument(
@@ -223,13 +273,13 @@ parser.add_argument(
 parser.add_argument(
     "--n_fft",
     type=int,
-    default=4096,
+    default=1024,
     help="FFT size.")
 
 parser.add_argument(
     "--hop_length",
     type=int,
-    default=441,
+    default=172,
     help="FFT hop length.")
 
 parser.add_argument(
@@ -241,6 +291,20 @@ parser.add_argument(
 """ Network parameters """
 parser.add_argument(
     "--resnet", dest="resnet_size", type=int, default=18, help="ResNet size"
+)
+
+parser.add_argument(
+    "--backbone",
+    type=str,
+    default="resnet",
+    choices=["resnet", "convnext"],
+    help="Backbone architecture to use (resnet or convnext, default: resnet)"
+)
+
+parser.add_argument(
+    "--pretrained",
+    action="store_true",
+    help="Use ImageNet pretrained weights for the backbone (transfer learning)"
 )
 
 parser.add_argument(
@@ -304,7 +368,7 @@ def get_audio_files():
 """
 Save the trained model and corresponding options.
 """
-def save_model(model, encoder, encoderOpts, classifier, classifierOpts, dataOpts, path, class_dist_dict, use_jit=False, min_max=False):
+def save_model(model, encoder, encoderOpts, classifier, classifierOpts, dataOpts, path, class_dist_dict, use_jit=False, min_max=False, backbone="resnet"):
     model = model.cpu()
     encoder = encoder.cpu()
     classifier = classifier.cpu()
@@ -312,6 +376,7 @@ def save_model(model, encoder, encoderOpts, classifier, classifierOpts, dataOpts
     classifier_state_dict = classifier.state_dict()
 
     save_dict = {
+        "backbone": backbone,
         "encoderOpts": encoderOpts,
         "classifierOpts": classifierOpts,
         "dataOpts": dataOpts,
@@ -370,6 +435,59 @@ def get_classes(database):
 
 
 """
+Compute sample weights for weighted sampling based on class distribution.
+Uses class_dist_dict from dataset to avoid loading audio files.
+"""
+def compute_sample_weights(dataset, strategy="sqrt_inverse_freq", rare_class_boost=1.5):
+    # Get class distribution from dataset (already computed during init)
+    class_dist_dict = dataset.class_dist_dict  # Maps class_name -> class_idx
+
+    # Count samples per class from filenames (fast, no audio loading)
+    class_counts = {idx: 0 for idx in class_dist_dict.values()}
+    sample_labels = []
+
+    for file_name in dataset.file_names:
+        # Extract class name from filename (CLASS-label_id_year_tape_start_end.wav)
+        if platform.system() == "Windows":
+            basename = file_name.split("\\")[-1]
+        else:
+            basename = file_name.split("/")[-1]
+        class_name = basename.split("-", 1)[0]
+        class_idx = class_dist_dict.get(class_name, 0)
+        sample_labels.append(class_idx)
+        class_counts[class_idx] = class_counts.get(class_idx, 0) + 1
+
+    total_samples = len(dataset)
+    num_classes = len(class_counts)
+
+    # Compute class weights based on strategy
+    if strategy == "inverse_freq":
+        class_weights = {c: total_samples / (num_classes * max(count, 1)) for c, count in class_counts.items()}
+    elif strategy == "sqrt_inverse_freq":
+        class_weights = {c: math.sqrt(total_samples / max(count, 1)) for c, count in class_counts.items()}
+    elif strategy == "effective_num":
+        beta = 0.9999
+        class_weights = {c: (1 - beta) / (1 - math.pow(beta, max(count, 1))) for c, count in class_counts.items()}
+    else:
+        class_weights = {c: 1.0 for c in class_counts.keys()}
+
+    # Apply rare class boost (for classes with < 5% of samples)
+    threshold = total_samples * 0.05
+    for c, count in class_counts.items():
+        if count < threshold:
+            class_weights[c] *= rare_class_boost
+
+    # Normalize weights
+    max_weight = max(class_weights.values()) if class_weights else 1.0
+    class_weights = {c: w / max_weight for c, w in class_weights.items()}
+
+    # Create sample weights
+    sample_weights = [class_weights[label] for label in sample_labels]
+
+    return sample_weights, class_counts, class_weights
+
+
+"""
 Main function to compute data preprocessing, network training, evaluation, and saving.
 """
 if __name__ == "__main__":
@@ -400,11 +518,23 @@ if __name__ == "__main__":
     log.debug("Number of spectrogram time-steps (input size = time-steps x frequency-bins) : {}".format(sequence_len))
     input_shape = (ARGS.batch_size, 1, dataOpts["n_freq_bins"], sequence_len)
 
-    log.info("Setting up model")
+    log.info("Setting up model with backbone: {}".format(ARGS.backbone))
 
-    encoder = Encoder(encoderOpts)
+    # Select encoder based on backbone argument
+    if ARGS.backbone == "convnext":
+        encoderOpts = DefaultConvNextEncoderOpts.copy()
+        encoderOpts["input_channels"] = 1
+        encoderOpts["pretrained"] = ARGS.pretrained
+        encoder = ConvNextEncoder(encoderOpts)
+        encoder_out_ch = encoder.output_channels  # 768 for ConvNeXt Tiny
+        log.info("Using ConvNeXt Tiny encoder (pretrained={})".format(ARGS.pretrained))
+    else:
+        encoder = Encoder(encoderOpts)
+        encoder_out_ch = 512 * encoder.block_type.expansion
+        log.info("Using ResNet-{} encoder".format(ARGS.resnet_size))
+
     log.debug("Encoder: " + str(encoder))
-    encoder_out_ch = 512 * encoder.block_type.expansion
+    log.debug("Encoder output channels: {}".format(encoder_out_ch))
 
     classifierOpts["input_channels"] = encoder_out_ch
     classifier = Classifier(classifierOpts)
@@ -451,17 +581,48 @@ if __name__ == "__main__":
         for split in split_fracs.keys()
     }
 
-    dataloaders = {
-        split: torch.utils.data.DataLoader(
-            datasets[split],
-            batch_size=ARGS.batch_size,
-            shuffle=True,
-            num_workers=ARGS.num_workers,
-            drop_last=False if split == "val" or split == "test" else True,
-            pin_memory=True,
-        )
-        for split in split_fracs.keys()
+    # Create dataloaders with optional weighted sampling
+    # Configure DataLoader kwargs for faster data loading
+    loader_kwargs = {
+        'batch_size': ARGS.batch_size,
+        'num_workers': ARGS.num_workers,
+        'pin_memory': True,
     }
+    # Enable persistent workers and prefetching for faster data loading when using multiple workers
+    if ARGS.num_workers > 0:
+        loader_kwargs['persistent_workers'] = True
+        loader_kwargs['prefetch_factor'] = 4
+
+    dataloaders = {}
+    for split in split_fracs.keys():
+        if split == "train" and ARGS.weighted_sampling:
+            log.info("Computing sample weights for weighted sampling...")
+            sample_weights, class_counts, class_weights = compute_sample_weights(
+                datasets[split],
+                strategy=ARGS.sampling_strategy,
+                rare_class_boost=ARGS.rare_class_boost
+            )
+            log.info(f"Class distribution: {class_counts}")
+            log.info(f"Class weights: {class_weights}")
+
+            sampler = WeightedRandomSampler(
+                weights=torch.DoubleTensor(sample_weights),
+                num_samples=len(datasets[split]),
+                replacement=True
+            )
+            dataloaders[split] = torch.utils.data.DataLoader(
+                datasets[split],
+                sampler=sampler,
+                drop_last=True,
+                **loader_kwargs,
+            )
+        else:
+            dataloaders[split] = torch.utils.data.DataLoader(
+                datasets[split],
+                shuffle=(split == "train"),
+                drop_last=False if split in ["val", "test"] else True,
+                **loader_kwargs,
+            )
 
     model = nn.Sequential(
         OrderedDict([("encoder", encoder), ("classifier", classifier)])
@@ -483,7 +644,8 @@ if __name__ == "__main__":
     elif classifierOpts["num_classes"] > 2:
         prefix = "multi_class_" + str(classifierOpts["num_classes"]) + "_classifier"
         metrics = {
-            "accuracy": m.Accuracy(ARGS.device)
+            "accuracy": m.Accuracy(ARGS.device),
+            "per_class_accuracy": m.PerClassAccuracy(classifierOpts["num_classes"], ARGS.device)
         }
     else:
         raise Exception("not a valid number of classes")
@@ -503,20 +665,49 @@ if __name__ == "__main__":
     )
 
     metric_mode = "max"
-    lr_scheduler = optim.lr_scheduler.ReduceLROnPlateau(
-        optimizer,
-        mode=metric_mode,
-        patience=patience_lr,
-        factor=ARGS.lr_decay_factor,
-        threshold=1e-3,
-        threshold_mode="abs",
-    )
+
+    # Set up learning rate scheduler
+    if ARGS.scheduler == "onecycle":
+        steps_per_epoch = len(dataloaders["train"])
+        total_steps = steps_per_epoch * ARGS.max_train_epochs
+        # For OneCycleLR, use max_lr = 10x the base LR (before batch scaling)
+        # ARGS.lr was already multiplied by batch_size, so divide it back
+        base_lr = ARGS.lr / ARGS.batch_size
+        max_lr = base_lr * 10  # 3e-4 * 10 = 3e-3
+        lr_scheduler = OneCycleLR(
+            optimizer,
+            max_lr=max_lr,
+            total_steps=total_steps,
+            pct_start=0.3,
+            anneal_strategy='cos',
+            div_factor=10,
+            final_div_factor=100
+        )
+        log.info(f"Using OneCycleLR scheduler (max_lr={max_lr}, total_steps={total_steps})")
+    else:
+        lr_scheduler = optim.lr_scheduler.ReduceLROnPlateau(
+            optimizer,
+            mode=metric_mode,
+            patience=patience_lr,
+            factor=ARGS.lr_decay_factor,
+            threshold=1e-3,
+            threshold_mode="abs",
+        )
+        log.info("Using ReduceLROnPlateau scheduler")
+
+    # Set up loss function with optional label smoothing
+    if ARGS.label_smoothing > 0:
+        loss_fn = nn.CrossEntropyLoss(label_smoothing=ARGS.label_smoothing)
+        log.info(f"Using CrossEntropyLoss with label_smoothing={ARGS.label_smoothing}")
+    else:
+        loss_fn = nn.CrossEntropyLoss()
+        log.info("Using CrossEntropyLoss without label smoothing")
 
     model = trainer.fit(
         dataloaders["train"],
         dataloaders["val"],
         dataloaders["test"],
-        loss_fn=nn.CrossEntropyLoss(),
+        loss_fn=loss_fn,
         optimizer=optimizer,
         scheduler=lr_scheduler,
         n_epochs=ARGS.max_train_epochs,
@@ -526,6 +717,7 @@ if __name__ == "__main__":
         metrics=metrics,
         val_metric="accuracy",
         val_metric_mode=metric_mode,
+        scheduler_step_per_batch=(ARGS.scheduler == "onecycle"),
     )
 
     encoder = model.encoder
@@ -536,6 +728,6 @@ if __name__ == "__main__":
 
     class_dist_dict = datasets["train"].class_dist_dict
 
-    save_model(model, encoder, encoderOpts, classifier, classifierOpts, dataOpts, path, class_dist_dict, use_jit=ARGS.jit_save, min_max=ARGS.min_max_norm)
+    save_model(model, encoder, encoderOpts, classifier, classifierOpts, dataOpts, path, class_dist_dict, use_jit=ARGS.jit_save, min_max=ARGS.min_max_norm, backbone=ARGS.backbone)
 
     log.close()

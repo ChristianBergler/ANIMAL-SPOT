@@ -1,0 +1,41 @@
+# ANIMAL-SPOT Requirements
+
+# PyTorch - install separately for your CUDA version if needed:
+# https://pytorch.org/get-started/locally/
+# Default: CPU version (works everywhere)
+torch>=2.0.0
+torchvision>=0.15.0
+torchaudio>=2.0.0
+
+# Audio processing
+librosa>=0.10.0
+soundfile>=0.12.0
+audioread>=3.0.0
+
+# Scientific computing
+numpy>=1.24.0,<2.0
+scipy>=1.10.0
+scikit-learn>=1.3.0
+scikit-image>=0.21.0
+
+# Visualization
+matplotlib>=3.7.0
+seaborn>=0.12.0
+
+# Deep learning utilities
+tensorboardX>=2.6
+tqdm>=4.65.0
+
+# Image processing
+opencv-python-headless>=4.8.0
+Pillow>=9.5.0
+
+# Hyperparameter optimization
+optuna>=3.4.0
+
+# Utilities
+pandas>=2.0.0
+pyyaml>=6.0
+
+# Optional: For faster audio loading
+# resampy>=0.4.0  # Alternative resampler
